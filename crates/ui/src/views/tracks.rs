@@ -393,22 +393,24 @@ pub(crate) fn track_row(
                                     }),
                             )
                         })
-                        // [ ··· 更多 ] 展开菜单：添加到歌单 / 从歌单移除
-                        .child(
-                            Button::new(("more", index))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Ellipsis)
-                                .tooltip("更多操作")
-                                .on_click(move |event, _window, cx| {
-                                    let position = event.position();
-                                    let song = menu_song.clone();
-                                    let listid = removable_listid.as_ref().map(ToString::to_string);
-                                    menu_shell
-                                        .update(cx, |shell, cx| shell.open_row_menu(song, listid, position, cx))
-                                        .ok();
-                                }),
-                        ),
+                        // [ ··· 更多 ] 展开菜单：仅歌单上下文提供「从歌单移除」
+                        .when(removable_listid.is_some(), |this| {
+                            this.child(
+                                Button::new(("more", index))
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip("更多操作")
+                                    .on_click(move |event, _window, cx| {
+                                        let position = event.position();
+                                        let song = menu_song.clone();
+                                        let listid = removable_listid.as_ref().map(ToString::to_string);
+                                        menu_shell
+                                            .update(cx, |shell, cx| shell.open_row_menu(song, listid, position, cx))
+                                            .ok();
+                                    }),
+                            )
+                        }),
                 )
         });
 

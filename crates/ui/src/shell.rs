@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use aria_api::model::{Page, Song};
@@ -18,7 +18,7 @@ use crate::bridge::{Backend, Msg, Nav};
 use crate::desktop_lyrics::{DesktopLyrics, DesktopLyricsView};
 use crate::theme::{
     ACCENT_GREEN, ACCENT_GREEN_HOVER, ACCENT_GREEN_LIGHT, CANVAS_BG, CARD_BG, CARD_BORDER, SURFACE_HOVER, TEXT_FAINT,
-    TEXT_MUTED, TEXT_PRIMARY, badge, cover_box, friendly_error_message, hex_rgb, main_card, notice, notice_with_icon,
+    TEXT_MUTED, TEXT_PRIMARY, badge, friendly_error_message, hex_rgb, main_card, notice, notice_with_icon,
     quality_badge, rgba, song_cover,
 };
 use crate::views::discover::DiscoverView;
@@ -116,8 +116,6 @@ pub(crate) struct AppShell {
     is_starting_personal_fm: bool,
     /// 队列已播完，等待下一批数据自动续播
     awaiting_personal_fm: bool,
-    /// 「添加到歌单」浮层：待添加的歌曲（None 表示未打开）
-    add_to: Option<Vec<Song>>,
     /// 歌曲行三点菜单（None 表示未打开）
     row_menu: Option<RowMenu>,
     /// 切音质重播时应保持暂停（切音质不改变当前播放状态）
@@ -232,7 +230,6 @@ impl AppShell {
             is_fetching_personal_fm: false,
             is_starting_personal_fm: false,
             awaiting_personal_fm: false,
-            add_to: None,
             row_menu: None,
             replay_paused: false,
             fm_mode_backup: None,
@@ -402,7 +399,6 @@ impl AppShell {
                 }
             },
             Msg::Liked(result) => self.on_liked(result, cx),
-            Msg::AddedToPlaylist(result) => self.on_added_to_playlist(result, cx),
             // 歌曲真实最高音质的批量结果：写入共享播放模型，各列表自行重渲染
             Msg::Qualities(list) => {
                 self.player.update(cx, |model, model_cx| {
@@ -1070,32 +1066,6 @@ impl AppShell {
         }
     }
 
-    /// 处理添加到指定歌单的结果
-    fn on_added_to_playlist(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
-        match result {
-            Ok(()) => {
-                self.set_toast("已添加到歌单".to_owned(), cx);
-                if let Some(views) = self.views.as_ref() {
-                    views.favorites.update(cx, FavoritesView::reload);
-                    views.favorites.update(cx, FavoritesView::refresh_current);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "添加到歌单失败");
-                self.set_toast(format!("添加失败: {}", friendly_error_message(&error)), cx);
-            }
-        }
-    }
-
-    /// 打开「添加到歌单」浮层
-    pub(crate) fn open_add_to(&mut self, songs: Vec<Song>, cx: &mut Context<Self>) {
-        if songs.is_empty() {
-            return;
-        }
-        self.add_to = Some(songs);
-        cx.notify();
-    }
-
     /// 在鼠标位置展开歌曲行的三点菜单
     pub(crate) fn open_row_menu(
         &mut self,
@@ -1544,10 +1514,14 @@ impl AppShell {
     /// 渲染歌曲行三点菜单（点击行尾「···」后在鼠标位置展开）
     fn row_menu_overlay(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let menu = self.row_menu.as_ref()?;
+        // 菜单只保留「从歌单移除」，非歌单上下文里没有可操作项，直接不显示
+        if menu.listid.is_none() {
+            return None;
+        }
         let viewport = window.viewport_size();
         // 从点击点向左下方展开，并夹在窗口内，避免菜单溢出被裁掉
         let width = 156.0_f32;
-        let height = if menu.listid.is_some() { 76.0 } else { 44.0 };
+        let height = 44.0_f32;
         let x = f32::from(menu.position.x);
         let y = f32::from(menu.position.y);
         let screen_width = f32::from(viewport.width);
@@ -1561,28 +1535,6 @@ impl AppShell {
         let fileid = song.fileid;
 
         let mut items = v_flex().w_full().gap(px(1.0));
-        items = items.child(
-            div()
-                .id("row_menu_add")
-                .role(Role::Button)
-                .cursor_pointer()
-                .w_full()
-                .h(px(30.0))
-                .px_2()
-                .gap(px(8.0))
-                .rounded(px(6.0))
-                .flex()
-                .items_center()
-                .text_xs()
-                .text_color(TEXT_PRIMARY)
-                .hover(|s| s.bg(SURFACE_HOVER))
-                .on_click(cx.listener(move |shell, _event, _window, cx| {
-                    shell.row_menu = None;
-                    shell.open_add_to(vec![song.clone()], cx);
-                }))
-                .child(Icon::new(IconName::ListPlus).size(px(13.0)).text_color(TEXT_MUTED))
-                .child("添加到歌单"),
-        );
         if let Some(listid) = listid {
             items = items.child(
                 div()
@@ -1638,172 +1590,6 @@ impl AppShell {
                         .on_mouse_down(MouseButton::Left, |_event, _window, cx| cx.stop_propagation())
                         .child(items),
                 )
-                .into_any_element(),
-        )
-    }
-
-    /// 渲染「添加到歌单」浮层
-    fn add_to_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let songs = self.add_to.as_ref()?;
-        let views = self.views.as_ref()?;
-        let playlists = views.favorites.read(cx).playlists.clone();
-        let shell = cx.entity().downgrade();
-        let backend = self.backend.clone();
-
-        let summary = if songs.len() == 1 {
-            SharedString::from(
-                songs
-                    .first()
-                    .map_or_else(String::new, |song| song.display_title().to_owned()),
-            )
-        } else {
-            SharedString::from(format!("{} 首歌曲", songs.len()))
-        };
-
-        let mut list = v_flex()
-            .id("add_to_scroll")
-            .max_h(px(320.0))
-            .overflow_y_scrollbar()
-            .gap(px(2.0));
-        for (idx, playlist) in playlists.iter().filter(|p| p.is_liked() || p.kind != 1).enumerate() {
-            let listid = playlist.listid.clone();
-            let name = SharedString::from(playlist.name.as_str());
-            let count = SharedString::from(playlist.count.to_string());
-            let liked = playlist.is_liked();
-            let songs_for_click = songs.clone();
-            let shell_for_click = shell.clone();
-            let backend_for_click = backend.clone();
-            list = list.child(
-                h_flex()
-                    .id(("add_to_item", idx))
-                    .role(Role::Button)
-                    .w_full()
-                    .px_2()
-                    .py_2()
-                    .rounded(px(7.0))
-                    .gap(px(10.0))
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(SURFACE_HOVER))
-                    .on_click(move |_event, _window, cx| {
-                        shell_for_click
-                            .update(cx, |shell, cx| {
-                                shell.add_to = None;
-                                cx.notify();
-                            })
-                            .ok();
-                        let app = backend_for_click.app();
-                        let songs = songs_for_click.clone();
-                        let listid = listid.clone();
-                        backend_for_click.spawn(async move {
-                            Msg::AddedToPlaylist(
-                                app.add_to_playlist(&listid, &songs)
-                                    .await
-                                    .map_err(|error| error.to_string()),
-                            )
-                        });
-                    })
-                    .child(if liked {
-                        div()
-                            .w(px(30.0))
-                            .h(px(30.0))
-                            .flex_shrink_0()
-                            .rounded(px(6.0))
-                            .bg(rgba(0xef4444, 0.14))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::Heart).size(px(14.0)).text_color(hex_rgb(0xef4444)))
-                            .into_any_element()
-                    } else {
-                        cover_box(&name, 30.0)
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_xs()
-                            .text_color(TEXT_PRIMARY)
-                            .truncate()
-                            .child(name),
-                    )
-                    .child(div().text_size(px(10.5)).text_color(TEXT_FAINT).child(count)),
-            );
-        }
-        // 歌单还没拉回来时给一句明确提示，别让浮层看起来像空的、点不动
-        if playlists.is_empty() {
-            list = list.child(notice_with_icon(
-                IconName::ListMusic,
-                "歌单列表还没加载完成，请稍后再试",
-            ));
-        }
-
-        let card = v_flex()
-            .w(px(380.0))
-            .max_h(px(440.0))
-            .p_4()
-            .gap(px(10.0))
-            .rounded(px(12.0))
-            .bg(CARD_BG)
-            .border_1()
-            .border_color(CARD_BORDER)
-            .shadow_lg()
-            // 卡片内的点击不能穿透到背景遮罩（否则点歌单会直接把浮层关掉）
-            .on_mouse_down(MouseButton::Left, |_event, _window, cx| cx.stop_propagation())
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(TEXT_PRIMARY)
-                                    .child("添加到歌单"),
-                            )
-                            .child(div().text_xs().text_color(TEXT_MUTED).child(summary)),
-                    )
-                    .child({
-                        let shell = shell.clone();
-                        Button::new("add_to_close")
-                            .ghost()
-                            .small()
-                            .icon(IconName::X)
-                            .tooltip("取消")
-                            .on_click(move |_event, _window, cx| {
-                                shell
-                                    .update(cx, |shell, cx| {
-                                        shell.add_to = None;
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            })
-                    }),
-            )
-            .child(list);
-
-        Some(
-            div()
-                .id("add_to_backdrop")
-                .absolute()
-                .inset_0()
-                .bg(hsla(0.0, 0.0, 0.0, 0.28))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(move |_event, _window, cx| {
-                    shell
-                        .update(cx, |shell, cx| {
-                            shell.add_to = None;
-                            cx.notify();
-                        })
-                        .ok();
-                })
-                .child(card)
                 .into_any_element(),
         )
     }
@@ -2080,8 +1866,7 @@ impl Render for AppShell {
                                 ("main_route_page", self.nav_seq),
                             ))),
                     )
-                    .children(self.queue_drawer(cx))
-                    .children(self.add_to_overlay(cx)),
+                    .children(self.queue_drawer(cx)),
             )
             .child(views.player_bar.clone())
             .children(self.toast_element(cx))

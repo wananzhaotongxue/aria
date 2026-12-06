@@ -51,8 +51,6 @@ pub(crate) enum Msg {
     TrackRemoved(Result<(), String>),
     /// 收藏到「我喜欢」结果
     Liked(Result<(), String>),
-    /// 添加到指定歌单结果
-    AddedToPlaylist(Result<(), String>),
     /// 一批歌曲的真实最高音质（hash → Hi-Res / SQ / 空串）
     Qualities(Vec<(String, &'static str)>),
     /// 当前曲目播放自然结束

@@ -780,24 +780,6 @@ impl Render for PlayerBar {
                                     Msg::Liked(app.like(&song).await.map_err(|error| error.to_string()))
                                 });
                             }),
-                    )
-                    .child(
-                        Button::new("player_add_to")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ListPlus)
-                            .tooltip("添加到歌单")
-                            .when(has_song, |this| {
-                                let shell = self.shell.clone();
-                                let queue = queue.clone();
-                                this.on_click(move |_event, _window, cx| {
-                                    let Some(song) = queue.get(current_index) else {
-                                        return;
-                                    };
-                                    let songs = vec![song.clone()];
-                                    shell.update(cx, |shell, cx| shell.open_add_to(songs, cx)).ok();
-                                })
-                            }),
                     ),
             )
             // 核心控制区与进度条（紧凑居中平衡布局，固定槽高防止 Hover 晃动）

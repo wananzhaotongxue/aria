@@ -229,16 +229,6 @@ impl FavoritesView {
         cx.notify();
     }
 
-    /// 当前勾选的歌曲（按列表顺序）
-    fn checked_songs(&self) -> Vec<Song> {
-        let mut indices: Vec<usize> = self.checked.iter().copied().collect();
-        indices.sort_unstable();
-        indices
-            .into_iter()
-            .filter_map(|index| self.songs.get(index).cloned())
-            .collect()
-    }
-
     /// 从当前歌单批量移除勾选的歌曲
     fn remove_checked(&mut self, _cx: &mut Context<Self>) {
         let Some(listid) = self.listid.clone() else {
@@ -471,23 +461,6 @@ impl FavoritesView {
                                                 .tooltip("勾选当前已加载的全部歌曲")
                                                 .on_click(cx.listener(|view, _event, _window, cx| {
                                                     view.check_all(cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("playlist_batch_add")
-                                                .secondary()
-                                                .small()
-                                                .icon(IconName::ListPlus)
-                                                .label("添加到歌单")
-                                                .disabled(checked_count == 0)
-                                                .on_click(cx.listener(|view, _event, _window, cx| {
-                                                    let songs = view.checked_songs();
-                                                    if songs.is_empty() {
-                                                        return;
-                                                    }
-                                                    view.shell
-                                                        .update(cx, |shell, cx| shell.open_add_to(songs, cx))
-                                                        .ok();
                                                 })),
                                         )
                                         .child(
