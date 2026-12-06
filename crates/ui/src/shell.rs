@@ -475,6 +475,15 @@ impl AppShell {
             Msg::Noop => {}
             Msg::Toast(text) => self.set_toast(text, cx),
             Msg::LoggedOut => self.on_logged_out(cx),
+            // 每日签到结果：已签到与到账都走同一条提示
+            Msg::CheckIn(result) => match result {
+                Ok(outcome) if outcome.already => self.set_toast("今日已签到，明天再来".to_owned(), cx),
+                Ok(outcome) => self.set_toast(
+                    format!("签到成功，到账 {} 小时畅听时长", outcome.hours),
+                    cx,
+                ),
+                Err(error) => self.set_toast(format!("签到失败: {error}"), cx),
+            },
             Msg::RemoveTracks { listid, fileids } => self.remove_tracks(&listid, &fileids),
         }
     }

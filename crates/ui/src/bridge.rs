@@ -20,6 +20,15 @@ pub(crate) enum Nav {
     Login,
 }
 
+/// 每日签到结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckInOutcome {
+    /// 今日是否已签到（上游 297002 按幂等成功处理）
+    pub already: bool,
+    /// 本次到账时长（小时）
+    pub hours: u64,
+}
+
 /// UI 异步消息枚举
 pub(crate) enum Msg {
     /// 验证码下发结果（剩余可用次数）
@@ -80,6 +89,8 @@ pub(crate) enum Msg {
     Toast(String),
     /// 已退出登录
     LoggedOut,
+    /// 每日签到（领取畅听 VIP）结果
+    CheckIn(Result<CheckInOutcome, String>),
     /// 触发从歌单批量移除单曲
     RemoveTracks {
         /// 歌单 listid

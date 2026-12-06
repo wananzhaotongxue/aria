@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use aria_store::{LYRIC_FONT_SIZE_MAX, LYRIC_FONT_SIZE_MIN, LYRIC_OPACITY_MIN};
 
-use crate::bridge::{Backend, Msg};
+use crate::bridge::{Backend, CheckInOutcome, Msg};
 use crate::desktop_lyrics::{COLOR_PRESETS, LyricStyle, parse_hex_color};
 use crate::format::QUALITY_CHOICES;
 use crate::shell::AppShell;
@@ -183,6 +183,20 @@ impl PreferencesView {
             match app.logout().await {
                 Ok(()) => Msg::LoggedOut,
                 Err(error) => Msg::Toast(format!("登出失败: {error}")),
+            }
+        });
+    }
+
+    /// 每日签到：领取当天畅听 VIP（上游按自然日幂等）
+    fn check_in(&mut self) {
+        let app = self.backend.app();
+        self.backend.spawn(async move {
+            match app.claim_daily_vip().await {
+                Ok(claim) => Msg::CheckIn(Ok(CheckInOutcome {
+                    already: claim.already_claimed,
+                    hours: claim.recharge_hours,
+                })),
+                Err(error) => Msg::CheckIn(Err(error.to_string())),
             }
         });
     }
@@ -430,6 +444,15 @@ impl Render for PreferencesView {
             .w_full()
             .gap(px(8.0))
             .child(Self::section("账号", "退出后本地收藏与缓存仍保留在这台电脑上"))
+            .child(
+                Button::new("pref_checkin")
+                    .small()
+                    .icon(IconName::Calendar)
+                    .label("每日签到")
+                    .when(logged_in, |this| this.on_click(cx.listener(|this, _event, _window, cx| {
+                        this.check_in();
+                    }))),
+            )
             .child(
                 Button::new("pref_logout")
                     .danger()
