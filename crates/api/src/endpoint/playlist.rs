@@ -42,6 +42,8 @@ pub async fn add_songs(api: &Api, listid: &str, songs: &[Song]) -> Result<()> {
         "data": resources,
     });
 
+    // 上游会校验查询串签名：多带一个未签名的扰动参数（`_aria_t`）会被直接判成
+    // 20006 签名错误，因此写操作只能用 NoStore（不缓存、不追加扰动）。
     let spec = RequestSpec::post("/cloudlist.service/v6/add_song")
         .body(body)
         .param("last_time", now_secs())
@@ -49,7 +51,7 @@ pub async fn add_songs(api: &Api, listid: &str, songs: &[Song]) -> Result<()> {
         .param("userid", userid)
         .param("token", token);
 
-    api.call(spec, Freshness::SideEffect).await?;
+    api.call(spec, Freshness::NoStore).await?;
     crate::endpoint::library::invalidate_playlist_cache(api, listid);
     Ok(())
 }
@@ -77,7 +79,7 @@ pub async fn delete_songs(api: &Api, listid: &str, fileids: &[i64]) -> Result<()
         .body(body)
         .header("x-router", crate::spec::CLOUD_ROUTER);
 
-    api.call(spec, Freshness::SideEffect).await?;
+    api.call(spec, Freshness::NoStore).await?;
     crate::endpoint::library::invalidate_playlist_cache(api, listid);
     Ok(())
 }
@@ -117,6 +119,10 @@ mod tests {
         assert_eq!(body["data"][0]["timelen"], 0);
         assert_eq!(request.query.iter().find(|(k, _)| k == "last_area").unwrap().1, "gztx");
         assert!(request.query.iter().all(|(k, _)| k != "p"), "不该走双加密通道");
+        assert!(
+            request.query.iter().all(|(k, _)| k != "_aria_t"),
+            "扰动参数会让上游判签名错误（20006）"
+        );
     }
 
     #[tokio::test]
@@ -130,6 +136,10 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["data"][0]["fileid"], 11);
         assert_eq!(body["data"][1]["fileid"], 22);
+        assert!(
+            request.query.iter().all(|(k, _)| k != "_aria_t"),
+            "扰动参数会让上游判签名错误（20006）"
+        );
     }
 
     #[tokio::test]
