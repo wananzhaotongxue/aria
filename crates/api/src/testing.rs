@@ -1,0 +1,50 @@
+//! 测试辅助工具：提供模拟设备、会话与客户端构建。
+#![cfg(test)]
+
+use std::sync::Arc;
+
+use crate::client::Api;
+use crate::spec::{Account, Session};
+use crate::transport::MockTransport;
+
+/// 构造预设设备指纹
+pub(crate) fn device(dfid: &str) -> aria_proto::Device {
+    aria_proto::Device {
+        guid: "e8456cee7fd2348cfa239342b10a23bd".to_owned(),
+        mid: "12345678901234567890".to_owned(),
+        mac: "02:00:00:00:00:00".to_owned(),
+        dev: "ABCDEFGHIJ".to_owned(),
+        webgl: "1".to_owned(),
+        dfid: dfid.to_owned(),
+    }
+}
+
+/// 构造已登录会话
+pub(crate) fn session() -> Session {
+    Session::new(device("DfidValue")).with_account(Account {
+        userid: 2_043_841_403,
+        token: "TOKEN123".to_owned(),
+        vip_type: 0,
+        vip_token: String::new(),
+    })
+}
+
+/// 构造未登录会话
+pub(crate) fn anonymous() -> Session {
+    Session::new(device("-"))
+}
+
+/// 构造已登录 API 客户端
+pub(crate) fn api(mock: Arc<MockTransport>) -> Api {
+    Api::new(mock, session(), 64)
+}
+
+/// 构造未登录 API 客户端
+pub(crate) fn anonymous_api(mock: Arc<MockTransport>) -> Api {
+    Api::new(mock, anonymous(), 64)
+}
+
+/// 构造指定 dfid 的 API 客户端
+pub(crate) fn api_with_dfid(mock: Arc<MockTransport>, dfid: &str) -> Api {
+    Api::new(mock, Session::new(device(dfid)), 64)
+}

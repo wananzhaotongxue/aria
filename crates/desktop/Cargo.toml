@@ -1,0 +1,27 @@
+[package]
+name        = "aria"
+description = "Aria音乐桌面客户端（薄二进制：装配 + 启动）"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+publish    = false
+
+[[bin]]
+name = "aria"
+path = "src/main.rs"
+
+[dependencies]
+aria-app   = { workspace = true }
+aria-ui    = { workspace = true }
+tokio      = { version = "1", features = ["rt-multi-thread", "macros"] }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
