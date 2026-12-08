@@ -1,5 +1,6 @@
 //! 每日推荐视图，包含问候卡片、分类专辑与推荐曲目列表。
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -36,6 +37,8 @@ pub(crate) struct DiscoverView {
     loading: bool,
     loaded: bool,
     error: Option<SharedString>,
+    /// 外壳推送的「我喜欢」hash 集合（红心据此切换收藏/取消收藏）
+    liked_hashes: Arc<HashSet<String>>,
     _sub: Subscription,
 }
 
@@ -71,8 +74,15 @@ impl DiscoverView {
             loading: false,
             loaded: false,
             error: None,
+            liked_hashes: Arc::new(HashSet::new()),
             _sub: sub,
         }
+    }
+
+    /// 接收外壳推送的「我喜欢」hash 集合
+    pub(crate) fn set_liked_hashes(&mut self, hashes: Arc<HashSet<String>>, cx: &mut Context<Self>) {
+        self.liked_hashes = hashes;
+        cx.notify();
     }
 
     /// 重置视图状态
@@ -188,6 +198,8 @@ impl Render for DiscoverView {
                 sizes,
                 move |view, range, _window, cx| {
                     let app: &App = cx;
+                    // 外壳推送的「我喜欢」集合，红心据此切换收藏/取消收藏
+                    let liked_hashes = view.liked_hashes.clone();
                     // 播放器状态整批读取一次，避免每行都做一次实体读取
                     let (cur_hash, is_playing) = current_play_state(&view.player, app);
                     let sel_entity = this_for_select.clone();
@@ -210,7 +222,7 @@ impl Render for DiscoverView {
                                     on_select: Some(on_select.clone()),
                                     qualities: &qualities,
                                     checked: None,
-                                    in_liked: false,
+                                    liked_hashes: Some(liked_hashes.as_ref()),
                                 },
                                 cur_hash.as_deref(),
                                 is_playing,

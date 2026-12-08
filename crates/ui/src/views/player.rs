@@ -18,7 +18,7 @@ use crate::bridge::{Backend, Msg, Nav};
 use crate::format::{QUALITY_CHOICES, format_duration, progress_percent};
 use crate::shell::AppShell;
 use crate::theme::{
-    ACCENT_GREEN, ACCENT_GREEN_HOVER, CARD_BG, CARD_BORDER, SURFACE_HOVER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY, badge,
+    ACCENT_GREEN, CARD_BG, CARD_BORDER, SURFACE_HOVER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY, badge,
     hex_rgb, quality_badge, rgba, song_cover,
 };
 use crate::views::tracks::{TrackRow, build_rows};
@@ -129,6 +129,7 @@ impl PlayerModel {
                 position_ms: 0,
                 duration_ms: 0,
                 volume: volume.clamp(0.0, 1.0),
+                levels: [0.0; aria_audio::LEVEL_BARS],
             },
             has_engine,
             queue: Arc::new(Vec::new()),
@@ -472,13 +473,18 @@ impl PlayerBar {
 
     /// 同步音频快照状态
     fn sync(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = self.player.update(cx, |model, model_cx| {
-            let changed = model.apply_snapshot(snapshot);
-            if changed {
-                model_cx.notify();
-            }
-            changed
-        });
+        // 关键：先改状态让 update 闭包结束，再延后 notify。
+        // 若在 update 闭包内调 model_cx.notify()，会同步派发 player 的观察器
+        // （桌面歌词 cx.observe(&player,...) 里再 notify），子视图重绘时
+        // `player.read(cx)` 与外层 update 的可变借用冲突，直接 panic
+        // （"RefCell already borrowed"）。与 Msg::Qualities 是同一反模式。
+        let changed = self.player.update(cx, |model, _model_cx| model.apply_snapshot(snapshot));
+        if changed {
+            let handle = self.player.clone();
+            cx.defer(move |cx| {
+                handle.update(cx, |_model, model_cx| model_cx.notify());
+            });
+        }
 
         // 只有曲目真的变了才重新格式化标题 ——
         // 进度每 180ms 变一次，若每次都重建标题就会持续产生字符串分配。
@@ -640,9 +646,194 @@ fn value_single(value: SliderValue) -> f32 {
     }
 }
 
+/// 彩虹色轮上的第 `index`/`count` 个色相（饱和度、亮度固定，保证每根都鲜艳）
+fn rainbow_hue(index: usize, count: usize) -> Hsla {
+    let hue = if count == 0 {
+        0.0
+    } else {
+        index as f32 / count as f32
+    };
+    hsla(hue, 0.88, 0.60, 1.0)
+}
+
+/// 彩虹色块序列：等宽铺满父容器，用于拼出 GPUI 两色渐变现不了的「五颜六色」
+fn rainbow_segments(count: usize) -> Vec<AnyElement> {
+    (0..count)
+        .map(|index| {
+            div()
+                .h_full()
+                .flex_1()
+                .bg(rainbow_hue(index, count))
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// 半透明玻璃水滴主体。
+///
+/// 不用静态高光：球体内部放几团半透明的蓝色液体，各自以不同速度和相位缓慢
+/// 漂移、胀缩，球体本身再做轻微挤压，整体呈现「液体在玻璃球里流动」的动态感。
+fn glass_droplet() -> Vec<AnyElement> {
+    const CENTER: f32 = 19.0; // 38px 按钮中心
+    const SIZE: f32 = 32.0; // 玻璃球直径
+    const TAU: f32 = std::f32::consts::TAU;
+    let mut layers = Vec::new();
+
+    // 球体外圈的呼吸光晕：缓慢胀缩，静止时也有流动感
+    layers.push(
+        div()
+            .absolute()
+            .rounded(px(19.0))
+            .bg(hsla(0.58, 0.90, 0.62, 0.18))
+            .with_animation(
+                ("drop_glow", 0usize),
+                Animation::new(Duration::from_millis(3200)).repeat().with_max_fps(30.0),
+                |halo, delta| {
+                    let phase = delta * TAU;
+                    let size = 38.0 + 2.8 * phase.sin();
+                    halo.w(px(size))
+                        .h(px(size))
+                        .top(px(CENTER - size / 2.0))
+                        .left(px(CENTER - size / 2.0))
+                },
+            )
+            .into_any_element(),
+    );
+
+    // 玻璃球主体：渐变角度持续旋转，球内明暗像液体一样翻滚
+    // 注意：gpui-pre 的 overflow_hidden 对子元素只按矩形裁剪（圆角不生效），
+    // 所以内部液体一律做成「完全内切于球体」的圆，绝不能溢出球体轮廓。
+    let body = div()
+        .absolute()
+        .top(px(CENTER - SIZE / 2.0))
+        .left(px(CENTER - SIZE / 2.0))
+        .w(px(SIZE))
+        .h(px(SIZE))
+        .rounded_full()
+        .bg(hsla(0.585, 0.82, 0.44, 0.62))
+        .shadow(vec![
+            // 四周内侧压暗，压出球体体积
+            BoxShadow::new(px(0.0), px(0.0), hsla(0.60, 0.85, 0.26, 0.55))
+                .blur_radius(px(6.0))
+                .inset(),
+        ])
+        .with_animation(
+            ("drop_liquid", 0usize),
+            Animation::new(Duration::from_millis(6000)).repeat().with_max_fps(30.0),
+            |ball, delta| {
+                // 渐变整体绕球心转一圈，明暗带像液体在球内打转
+                let angle = 120.0 + 360.0 * delta;
+                // 亮暗停点轻微胀缩，避免匀速旋转显得机械
+                let wobble = 0.05 * (delta * TAU * 2.0).sin();
+                ball.bg(linear_gradient(
+                    angle,
+                    linear_color_stop(hsla(0.55, 0.92, 0.76, 0.80), (0.05 + wobble).max(0.0)),
+                    linear_color_stop(hsla(0.63, 0.90, 0.20, 0.94), (0.72 + wobble).min(1.0)),
+                ))
+            },
+        )
+        // 气泡一：较大的浅色气泡，绕球心缓慢环游（半径受限于内切区域）
+        .child(
+            div()
+                .absolute()
+                .w(px(16.0))
+                .h(px(16.0))
+                .rounded_full()
+                .bg(hsla(0.55, 0.85, 0.80, 0.34))
+                .with_animation(
+                    ("liquid_a", 0usize),
+                    Animation::new(Duration::from_millis(4200)).repeat().with_max_fps(30.0),
+                    |blob, delta| {
+                        let p = delta * TAU;
+                        blob.top(px(8.0 + 4.0 * p.sin()))
+                            .left(px(8.0 + 4.0 * p.cos()))
+                    },
+                ),
+        )
+        // 气泡二：深色小气泡反向环游，制造层次
+        .child(
+            div()
+                .absolute()
+                .w(px(9.0))
+                .h(px(9.0))
+                .rounded_full()
+                .bg(hsla(0.64, 0.85, 0.24, 0.38))
+                .with_animation(
+                    ("liquid_b", 0usize),
+                    Animation::new(Duration::from_millis(3100)).repeat().with_max_fps(30.0),
+                    |blob, delta| {
+                        let p = delta * TAU;
+                        blob.top(px(13.0 - 8.0 * p.sin()))
+                            .left(px(13.0 + 8.0 * p.cos()))
+                    },
+                ),
+        )
+        // 极淡描边：玻璃球与背景的分界
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .rounded_full()
+                .border_1()
+                .border_color(hsla(0.58, 0.60, 0.80, 0.35)),
+        )
+        .into_any_element();
+    layers.push(body);
+
+    layers
+}
+
+/// 构造实时音浪柱状条（由音频引擎输出的近似包络能量驱动）。
+///
+/// `levels` 长度应为 `aria_audio::LEVEL_BARS`；`height` 为整个条区的总高，
+/// 柱子底部对齐、顶端随能量起伏。播放时叠加轻微上下呼吸动画，让静音段落
+/// 也保持「活」的视觉，暂停时柱子回落到一条平齐基线。
+/// 每根柱子按索引取自彩虹色轮，整条音浪呈五颜六色。
+pub(crate) fn level_bar_strip(levels: &[f32], height: f32, is_playing: bool) -> AnyElement {
+    let bar_count = aria_audio::LEVEL_BARS;
+    let gap = 2.0;
+    let bar_w = 2.5;
+    let max_h = (height - 6.0).max(4.0);
+    let mut strip = h_flex()
+            .gap(px(gap))
+            .items_end()
+            .h(px(height))
+            .w(px(bar_count as f32 * (bar_w + gap) - gap));
+
+        for (index, level) in levels.iter().take(bar_count).enumerate() {
+            // 能量映射到柱高（预留 4px 基线）；未播放时统一回落到基线
+            let target_h = if is_playing {
+                (4.0 + max_h * level.clamp(0.0, 1.0)).clamp(4.0, height)
+            } else {
+                4.0
+            };
+            let bar = div()
+                .w(px(bar_w))
+                .rounded(px(bar_w / 2.0))
+                .bg(rainbow_hue(index, bar_count))
+                .h(px(target_h));
+            // 播放时给每根柱子一个错峰的小幅呼吸，视觉更「活」
+            let bar = if is_playing {
+                let duration = Duration::from_millis(700 + (index as u64 % 4) * 120);
+                bar.with_animation(
+                    ("bar_wave", index),
+                    Animation::new(duration).repeat().with_easing(pulsating_between(0.85, 1.15)),
+                    move |bar, delta| bar.h(px(target_h * delta)),
+                )
+                .into_any_element()
+            } else {
+                bar.into_any_element()
+            };
+            strip = strip.child(bar);
+        }
+        strip.into_any_element()
+}
 impl Render for PlayerBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (position, duration, has_engine, volume, queue, current_index, play_mode, radio) = {
+        let (position, duration, has_engine, volume, queue, current_index, play_mode, radio, levels) = {
             let model = self.player.read(cx);
             (
                 model.snapshot.position_ms,
@@ -655,6 +846,7 @@ impl Render for PlayerBar {
                 model.index,
                 model.mode,
                 model.radio,
+                model.snapshot.levels,
             )
         };
         // 当前曲目的真实最高音质与全局音质偏好（一次读取，渲染期零分配）
@@ -691,6 +883,7 @@ impl Render for PlayerBar {
 
         h_flex()
             .h(px(72.0))
+            .flex_shrink_0()
             .w_full()
             .px_5()
             .gap(px(16.0))
@@ -699,9 +892,10 @@ impl Render for PlayerBar {
             .border_color(CARD_BORDER)
             .items_center()
             // 封面、曲目信息与收藏按钮
+            // 宽度预留足够空间给音浪条（24 根 ≈106px），否则歌名会被 truncate 压成 0 宽
             .child(
                 h_flex()
-                    .w(px(250.0))
+                    .w(px(340.0))
                     .min_w(px(0.0))
                     .gap(px(12.0))
                     .items_center()
@@ -735,6 +929,8 @@ impl Render for PlayerBar {
                                     .into_any_element()
                             }),
                     )
+                    // 实时音浪：紧贴封面的动态柱状能量条（播放时随音乐起伏）
+                    .child(level_bar_strip(&levels, 44.0, self.playing))
                     .child(
                         v_flex()
                             .flex_1()
@@ -824,46 +1020,36 @@ impl Render for PlayerBar {
                                         shell_prev.update(cx, AppShell::play_prev).ok();
                                     }),
                             )
-                            // 播放/暂停按钮（形态变换 Morphing 与微弹性回缩 Scale: 1.0 -> 0.94 -> 1.0）
+                            // 播放/暂停按钮：半透明玻璃水滴（蓝色半透明主体，透光、
+                            // 表面鼓包、顶部大高光，像一滴真正的玻璃水珠）
                             .child(
                                 div()
-                                    .id("toggle_play_btn")
-                                    .role(Role::Button)
-                                    .cursor_pointer()
-                                    .w(px(38.0))
-                                    .h(px(38.0))
-                                    .rounded_full()
-                                    .bg(ACCENT_GREEN)
-                                    .hover(|s| s.bg(ACCENT_GREEN_HOVER))
-                                    .active(|s| s.bg(hex_rgb(0x047857)))
-                                    .shadow_sm()
+                                    .w(px(48.0))
+                                    .h(px(48.0))
+                                    .relative()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.play_btn_clicked_seq += 1;
-                                        this.toggle();
-                                        cx.notify();
-                                    }))
-                                    .with_animation(
-                                        ("play_btn_press", self.play_btn_clicked_seq),
-                                        Animation::new(crate::motion::DURATION_MICRO).with_easing(crate::motion::apple_damping_spring()),
-                                        |btn, delta| {
-                                            let s = if delta < 0.5 {
-                                                38.0 - 2.4 * (delta * 2.0)
-                                            } else {
-                                                35.6 + 2.4 * ((delta - 0.5) * 2.0)
-                                            };
-                                            btn.w(px(s)).h(px(s))
-                                        },
-                                    )
                                     .child(
                                         div()
-                                            .with_animation(
-                                                ("play_icon_morph", usize::from(self.playing)),
-                                                Animation::new(crate::motion::DURATION_MICRO).with_easing(crate::motion::apple_damping_spring()),
-                                                |icon, delta| icon.opacity(0.70 + 0.30 * delta),
-                                            )
+                                            .id("toggle_play_btn")
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .relative()
+                                            .w(px(38.0))
+                                            .h(px(38.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.opacity(0.92))
+                                            .active(|s| s.opacity(0.82))
+                                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                                this.play_btn_clicked_seq += 1;
+                                                this.toggle();
+                                                cx.notify();
+                                            }))
+                                            // 半透明玻璃水滴主体
+                                            .children(glass_droplet())
                                             .child(play_pause_icon(self.playing)),
                                     ),
                             )
@@ -936,24 +1122,28 @@ impl Render for PlayerBar {
                                         )
                                     })
                                     .when(has_song && !self.progress_hovered && !self.dragging, |this| {
-                                        // 常态：3px 极细灰轨 + 已播进度填充 + 进度点（不悬停也看得到播放位置）
+                                        // 常态：整条轨道铺满连续彩虹（64 段无缝拼接），
+                                        // 未播部分只压暗不改变色相 —— 任何进度下都是五颜六色的。
                                         this.child(
                                             div()
                                                 .w_full()
                                                 .h(px(3.0))
                                                 .rounded_full()
-                                                .bg(rgba(0xffffff, 0.14))
                                                 .relative()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .children(rainbow_segments(64))
+                                                // 未播区压暗：颜色仍在，只是比已播段暗一档
                                                 .child(
                                                     div()
                                                         .absolute()
-                                                        .left(px(0.0))
                                                         .top(px(0.0))
-                                                        .h_full()
-                                                        .rounded_full()
-                                                        .bg(ACCENT_GREEN)
-                                                        .w(relative(played_ratio)),
+                                                        .bottom(px(0.0))
+                                                        .right(px(0.0))
+                                                        .left(relative(played_ratio))
+                                                        .bg(rgba(0x00_00_00, 0.62)),
                                                 )
+                                                // 播放头：白色小圆点，压在彩虹上更清晰
                                                 .child(
                                                     div()
                                                         .absolute()
@@ -962,18 +1152,19 @@ impl Render for PlayerBar {
                                                         .ml(px(-3.0))
                                                         .size(px(8.0))
                                                         .rounded_full()
-                                                        .bg(ACCENT_GREEN),
+                                                        .bg(hex_rgb(0xffffff)),
                                                 ),
                                         )
                                     })
                                     .when(has_song && (self.progress_hovered || self.dragging), |this| {
                                         // 悬停/拖拽状态：进度条加粗至 5px，浮现滑块与精准时间点跟随气泡 (Timeline Scrubbing)
+                                        // 强调色跟着进度在彩虹色轮上移动
+                                        let accent = hsla(played_ratio * 0.9375, 0.85, 0.58, 1.0);
                                         this.child(
                                             Slider::new(&self.progress)
                                                 .w_full()
-                                                // 悬停/拖拽时已播部分与手柄仍为品牌绿，不随轨道变色
-                                                .bg(ACCENT_GREEN)
-                                                .text_color(ACCENT_GREEN),
+                                                .bg(accent)
+                                                .text_color(accent),
                                         )
                                             .when_some(self.hover_scrub_ratio, |this, ratio| {
                                                 let duration = self.player.read(cx).snapshot.duration_ms;

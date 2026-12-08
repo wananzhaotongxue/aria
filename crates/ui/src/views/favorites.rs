@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
+    Disableable as _, Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,8 +17,8 @@ use aria_api::model::{Playlist, Song};
 use crate::bridge::{Backend, Msg};
 use crate::shell::AppShell;
 use crate::theme::{
-    ACCENT_GREEN, ACCENT_GREEN_LIGHT, CARD_BORDER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY, badge, friendly_error_message,
-    hex_rgb, notice_with_icon, row_sizes, song_cover,
+    ACCENT_GREEN, ACCENT_GREEN_LIGHT, CARD_BORDER, TEXT_FAINT, badge, friendly_error_message,
+    notice_with_icon, row_sizes,
 };
 use crate::views::player::PlayerModel;
 use crate::views::tracks::{
@@ -49,6 +49,8 @@ pub(crate) struct FavoritesView {
     batch: bool,
     /// 批量选择的行下标（Arc 让每帧读取零分配）
     checked: Arc<HashSet<usize>>,
+    /// 外壳推送的「我喜欢」hash 集合（红心据此切换收藏/取消收藏）
+    liked_hashes: Arc<HashSet<String>>,
     _sub: Subscription,
 }
 
@@ -82,8 +84,15 @@ impl FavoritesView {
             request_seq: 0,
             batch: false,
             checked: Arc::new(HashSet::new()),
+            liked_hashes: Arc::new(HashSet::new()),
             _sub: sub,
         }
+    }
+
+    /// 接收外壳推送的「我喜欢」hash 集合
+    pub(crate) fn set_liked_hashes(&mut self, hashes: Arc<HashSet<String>>, cx: &mut Context<Self>) {
+        self.liked_hashes = hashes;
+        cx.notify();
     }
 
     /// 重置视图状态并废弃在途请求
@@ -188,13 +197,37 @@ impl FavoritesView {
                 crate::views::tracks::request_qualities(&self.player, &self.backend, &songs, cx);
                 self.songs = Arc::new(songs);
                 self.error = None;
+                // 当前展示的是「我喜欢」时，把歌曲 hash 集合上报给外壳，
+                // 供各列表红心按钮据此切换收藏/取消收藏。
+                // 注意：`on_tracks` 本身在 shell 的一次 update 里执行，直接 `shell.update`
+                // 会重入 panic，必须用 `cx.defer` 延到本次更新结束之后再写入。
+                let is_liked = self
+                    .selected
+                    .and_then(|idx| self.playlists.get(idx))
+                    .is_some_and(Playlist::is_liked);
+                if is_liked {
+                    let hashes: Arc<HashSet<String>> = Arc::new(
+                        self.songs.iter().map(|song| song.hash.clone()).collect(),
+                    );
+                    let shell = self.shell.clone();
+                    cx.defer(move |cx| {
+                        shell
+                            .update(cx, |shell, cx| shell.set_liked_hashes(hashes, cx))
+                            .ok();
+                    });
+                }
             }
             Err(error) => {
                 tracing::warn!(%error, "加载曲目失败");
-                self.songs = Arc::new(Vec::new());
-                self.rows = Arc::new(Vec::new());
-                self.sizes = row_sizes(0);
-                self.error = Some(friendly_error_message(&error).into());
+                if self.songs.is_empty() {
+                    // 只有空列表才显示报错占位；已有曲目时静默跳过，
+                    // 否则整单重拉偶发失败会把界面覆盖成「服务响应异常」，
+                    // 让人误以为收藏/取消收藏操作失败。
+                    self.songs = Arc::new(Vec::new());
+                    self.rows = Arc::new(Vec::new());
+                    self.sizes = row_sizes(0);
+                    self.error = Some(friendly_error_message(&error).into());
+                }
             }
         }
         cx.notify();
@@ -205,6 +238,37 @@ impl FavoritesView {
         if let Some(index) = self.selected {
             self.select(index, cx);
         }
+    }
+
+    /// 乐观更新：在收藏/取消收藏返回之前，先把本地歌曲列表同步成目标状态。
+    ///
+    /// 只作用于当前选中歌单，避免影响用户正在浏览的其它列表。
+    /// 后台仍会照常触发 `refresh_current` 拉取权威数据，返回后一次性覆盖。
+    pub(crate) fn apply_liked_optimistic(&mut self, song: &Song, liked: bool, cx: &mut Context<Self>) {
+        // 只有「我喜欢」的曲目列表才有意义
+        let is_liked = self
+            .selected
+            .and_then(|idx| self.playlists.get(idx))
+            .is_some_and(Playlist::is_liked);
+        if !is_liked {
+            return;
+        }
+        let mut songs: Vec<Song> = self.songs.iter().cloned().collect();
+        if liked {
+            if songs.iter().any(|s| s.hash == song.hash) {
+                return;
+            }
+            // 新歌插到顶部，用户能立刻看到
+            songs.insert(0, song.clone());
+        } else {
+            songs.retain(|s| s.hash != song.hash);
+        }
+        let new_rows = build_rows(&songs);
+        let len = songs.len();
+        self.songs = Arc::new(songs);
+        self.rows = Arc::new(new_rows);
+        self.sizes = row_sizes(len);
+        cx.notify();
     }
 
     /// 进入/退出批量选择模式
@@ -257,6 +321,7 @@ impl FavoritesView {
         qualities: &std::collections::HashMap<String, &'static str>,
         checked: Option<&HashSet<usize>>,
         on_select: Option<SelectCallback>,
+        liked_hashes: Option<&HashSet<String>>,
     ) -> AnyElement {
         let (cur_hash, is_playing) = play;
         let this_hash = self.songs.get(index).map(|s| s.hash.as_str());
@@ -264,11 +329,6 @@ impl FavoritesView {
         let Some(row) = self.rows.get(index) else {
             return div().into_any_element();
         };
-        // 「我喜欢」里的歌已经在收藏里，不再展示收藏按钮
-        let in_liked = self
-            .selected
-            .and_then(|idx| self.playlists.get(idx))
-            .is_some_and(Playlist::is_liked);
         track_row(
             index,
             row,
@@ -281,7 +341,7 @@ impl FavoritesView {
                 on_select,
                 qualities,
                 checked,
-                in_liked,
+                liked_hashes,
             },
             listid,
             is_current,
@@ -291,60 +351,7 @@ impl FavoritesView {
 
     /// 渲染曲目列表区域（桌面端仪式感 Header 视觉重塑与表格多列视图）
     fn track_area(&self, cx: &Context<Self>) -> AnyElement {
-        let is_liked = self
-            .selected
-            .and_then(|idx| self.playlists.get(idx))
-            .is_some_and(Playlist::is_liked)
-            || self.heading == "我喜欢";
-
-        let total_count = self
-            .selected
-            .and_then(|idx| self.playlists.get(idx))
-            .map_or(self.songs.len(), |p| p.count as usize);
-
-        let username = self
-            .backend
-            .app()
-            .store()
-            .account()
-            .ok()
-            .flatten()
-            .map(|a| a.nickname)
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "我".to_owned());
-
-        // 1. 封面区：尺寸放大至 160×160px（圆角 12px），“我喜欢”使用专门定制的渐变色红心封面与柔光漫反射投影
-        let cover_element = if is_liked {
-            div()
-                .size(px(160.0))
-                .flex_shrink_0()
-                .rounded(px(12.0))
-                .bg(linear_gradient(
-                    135.0,
-                    linear_color_stop(hex_rgb(0xff4b72), 0.0),
-                    linear_color_stop(hex_rgb(0xff758c), 1.0),
-                ))
-                .shadow_xl()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(IconName::Heart).size(px(64.0)).text_color(rgb(0xffffff)))
-                .into_any_element()
-        } else {
-            let first_cover = self.songs.first().map(|s| s.cover_at(400)).unwrap_or_default();
-            div()
-                .size(px(160.0))
-                .flex_shrink_0()
-                .rounded(px(12.0))
-                .shadow_lg()
-                .overflow_hidden()
-                .child(song_cover(&first_cover, self.heading.as_ref(), 160.0))
-                .into_any_element()
-        };
-
-        // 2. 元信息区与操作工具条（垂直排列）
-        let meta_count_text = format!("共 {total_count} 首歌曲");
-
+        // 1. 元信息区与操作工具条（垂直排列）
         let songs_for_play = self.songs.clone();
         let shell_for_play = self.shell.clone();
         let has_songs = !self.songs.is_empty();
@@ -357,58 +364,11 @@ impl FavoritesView {
             .items_end()
             .border_b_1()
             .border_color(CARD_BORDER)
-            .child(cover_element)
             .child(
                 v_flex()
                     .flex_1()
                     .min_w(px(0.0))
                     .gap(px(8.0))
-                    // 小字标签：歌单
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(badge(
-                                if is_liked { "我喜欢的音乐" } else { "收藏的歌单" },
-                                ACCENT_GREEN_LIGHT,
-                                ACCENT_GREEN,
-                            )),
-                    )
-                    // 超大标题：28px Semi-Bold
-                    .child(
-                        div()
-                            .text_size(px(28.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(TEXT_PRIMARY)
-                            .truncate()
-                            .child(self.heading.clone()),
-                    )
-                    // 作者与曲目总数：用户头像 + rushzb · 共 241 首歌曲
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .items_center()
-                            .text_xs()
-                            .text_color(TEXT_MUTED)
-                            .child(
-                                div()
-                                    .size(px(22.0))
-                                    .rounded_full()
-                                    .bg(ACCENT_GREEN_LIGHT)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icon::new(IconName::User).size(px(12.0)).text_color(ACCENT_GREEN)),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(TEXT_PRIMARY)
-                                    .child(username),
-                            )
-                            .child(div().text_color(TEXT_FAINT).child("·"))
-                            .child(div().child(meta_count_text)),
-                    )
                     // 操作工具条：播放/批量管理与更多操作
                     .child(
                         div()
@@ -513,9 +473,11 @@ impl FavoritesView {
             let listid = listid.clone();
             // 音质缓存是 Arc：克隆仅递增引用计数，渲染期零分配
             let qualities = self.player.read(cx).qualities.clone();
-            let batch = self.batch;
-            let checked = self.checked.clone();
             let this_for_select = this.clone();
+            // 批量态与红心收藏态都必须在闭包内实时读取视图字段：闭包外按值捕获的
+            // 快照在点击后不会更新，行外观会永远停留在点击前的状态。
+            // 注意不能在闭包内用 `shell.read(cx)` 读外壳实体——外壳此刻正在自身
+            // render 中，重复借用同一个 RefCell 会 panic。
             v_virtual_list(
                 this,
                 ElementId::Name(SharedString::new_static("playlist-tracks")),
@@ -523,6 +485,9 @@ impl FavoritesView {
                 move |view, range, _window, cx| {
                     let app: &App = cx;
                     let (cur_hash, is_playing) = current_play_state(&view.player, app);
+                    let batch = view.batch;
+                    let checked = view.checked.clone();
+                    let liked_hashes = view.liked_hashes.clone();
                     // 批量模式下单击只勾选，不切歌
                     let on_select: Option<SelectCallback> = batch.then(|| {
                         let daily = this_for_select.clone();
@@ -540,6 +505,7 @@ impl FavoritesView {
                                 &qualities,
                                 batch.then_some(checked.as_ref()),
                                 on_select.clone(),
+                                Some(liked_hashes.as_ref()),
                             )
                         })
                         .collect::<Vec<_>>()

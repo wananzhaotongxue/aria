@@ -25,12 +25,15 @@ fn build_typed<T>(
 ) -> Result<Stream, Error>
 where
     T: SizedSample + FromSample<f32> + 'static,
+    f32: cpal::FromSample<T>,
 {
     // 实时线程禁止调用 tracing：格式化会分配内存，抢全局订阅锁会造成优先级反转。
     // 这里只把错误文本放进共享槽位，由解码线程（非实时）负责打日志。
     // 错误回调与数据回调各自持有一份 Arc，互不抢占所有权。
     let err_shared = shared.clone();
     let err_fn = move |e: cpal::StreamError| err_shared.record_stream_error(e.to_string());
+    // 实时线程不允许在回调里借用外部配置，提前拷贝声道数
+    let channels = config.channels as usize;
     device
         .build_output_stream(
             config,
@@ -47,6 +50,30 @@ where
                         *slot = T::from_sample(0.0);
                     }
                 }
+                // 实时音浪：把设备样本转 f32 求分段时间包络，写入共享槽位。
+                // 播放中按真实样本计算；停止时样本全为零，柱子自然回落。
+                let frames = data.len() / channels.max(1);
+                let mut levels = [0.0f32; crate::levels::LEVEL_BARS];
+                // 逐段切分并求 RMS（不整体拷贝，避免大块分配）
+                let frames_per_bar = (frames / crate::levels::LEVEL_BARS).max(1);
+                for (bar, slot) in levels.iter_mut().enumerate() {
+                    let start = bar * frames_per_bar * channels.max(1);
+                    let end = ((bar + 1) * frames_per_bar * channels.max(1)).min(data.len());
+                    if start >= end {
+                        *slot = 0.0;
+                        continue;
+                    }
+                    let mut sum = 0.0f64;
+                    let mut count = 0usize;
+                    for sample in &data[start..end] {
+                        let v = f64::from(<f32 as cpal::FromSample<T>>::from_sample_(*sample));
+                        sum += v * v;
+                        count += 1;
+                    }
+                    let rms = (sum / count.max(1) as f64).sqrt() as f32;
+                    *slot = (rms * 3.2).clamp(0.0, 1.0);
+                }
+                shared.store_levels(&levels);
             },
             err_fn,
             None,

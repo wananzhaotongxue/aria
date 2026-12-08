@@ -192,7 +192,19 @@ impl Song {
                 ],
             ),
             duration_ms,
-            fileid: codec::pick_i64(value, &["fileid", "file_id"]),
+            // fileid 在部分端点（发现/搜索/歌单详情）里嵌套在 file_info 等子结构内，
+            // 顶层 pick_i64 会返回 0，导致取消收藏时缺 fileid。多级路径兜底。
+            fileid: codec::pick_i64_paths(
+                value,
+                &[
+                    &["fileid"],
+                    &["file_id"],
+                    &["file_info", "fileid"],
+                    &["file_info", "file_id"],
+                    &["song_info", "fileid"],
+                    &["song_info", "file_id"],
+                ],
+            ),
             mixsongid: codec::pick_i64(value, &["mixsongid", "mix_song_id"]),
             privilege: codec::pick_i64(value, &["privilege", "pay_type"]),
             cover,

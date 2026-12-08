@@ -8,6 +8,7 @@
 //! 避免两边各存一份后出现「设置里改了颜色、浮窗还是旧色」的割裂。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -23,12 +24,24 @@ const WINDOW_BOTTOM_GAP: f32 = 48.0;
 /// 拿不到显示器信息时的兜底分辨率
 const FALLBACK_DISPLAY: (f32, f32) = (1280.0, 800.0);
 
+/// 主歌词行高倍率。
+///
+/// 中文字体在字号较大时字形会溢出 1em 行盒（ascent 高、descent 深），
+/// 行高给 1.25 时 `line_clamp` 触发的 `overflow:hidden` 会把字顶切掉一截。
+/// 1.45 给足上下余量，字形完整可见。
+const LINE_HEIGHT_RATIO: f32 = 1.45;
+
 /// 按字号算出浮窗尺寸：窗口只比文字本身略大一圈，避免大片空白区域挡住鼠标
-fn window_size(font_size: f32) -> (f32, f32) {
+fn window_size(font_size: f32, show_next: bool) -> (f32, f32) {
     let width = (font_size * 15.0).clamp(320.0, 820.0);
-    // 两行主歌词 + 一行下一句（没有控制条）
-    let height = (font_size * 3.2 + 12.0).clamp(110.0, 260.0);
-    (width, height)
+    // 主歌词最多两行（`line_clamp(2)`），开了「下一句」再叠一行小字。
+    // 窗口画布按 GPUI 边缘裁切，给少了第二行会整个看不见。
+    // 行高必须与渲染里的估算一致，否则命中区会算矮把字切掉。
+    let mut height = font_size * 2.0 * LINE_HEIGHT_RATIO;
+    if show_next {
+        height += 6.0 + font_size * 0.58 * LINE_HEIGHT_RATIO;
+    }
+    (width, (height + 24.0).clamp(88.0, 300.0))
 }
 
 /// 量出文本在给定字号下的自然宽度（逻辑像素）
@@ -208,6 +221,8 @@ pub(crate) struct DesktopLyricsView {
     state: Entity<DesktopLyrics>,
     /// 是否已经完成首帧的窗口外观调整（只需做一次）
     backdrop_cleared: bool,
+    /// 是否已经启动置顶看门狗（只需一次）
+    topmost_watch: bool,
     /// 建窗后要还原到的位置（逻辑像素）
     restore_pos: Option<(f32, f32)>,
     /// 已应用的命中区域（逻辑像素，四舍五入后比较，变化时才重建）
@@ -231,6 +246,7 @@ impl DesktopLyricsView {
             player,
             state,
             backdrop_cleared: false,
+            topmost_watch: false,
             restore_pos,
             hit_region: None,
             _subs: vec![player_sub, state_sub],
@@ -246,6 +262,25 @@ impl Render for DesktopLyricsView {
             crate::win_accent::disable_lyrics_backdrop(window);
             if let Some((x, y)) = self.restore_pos {
                 crate::win_accent::move_window(window, x, y);
+            }
+            // 置顶看门狗：主窗口或应用自己的菜单/对话框激活后可能抢到浮窗上面，
+            // 每秒把浮窗重新插回置顶层顶部，保证歌词始终最优先显示。
+            if !self.topmost_watch {
+                self.topmost_watch = true;
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let alive = this
+                            .update_in(cx, |_view, window, _cx| {
+                                crate::win_accent::ensure_topmost(window);
+                            })
+                            .is_ok();
+                        if !alive {
+                            return;
+                        }
+                    }
+                })
+                .detach();
             }
             // gpui-component 会给每个窗口的根视图铺一层主题底色，不清掉的话
             // 文字背后就是一块半透明面板。根视图要等首帧之后才挂载，所以延一帧再清。
@@ -279,10 +314,14 @@ impl Render for DesktopLyricsView {
         // 文字的可折行上限跟随窗口宽度，换字号重建窗口后也不会溢出
         let text_max_w = f32::from(window.bounds().size.width) - 24.0;
         let has_lines = lines > 0;
-        let (current_text, next_text) = {
+        let (current_text, mut next_text) = {
             let state = self.state.read(cx);
             state.current_and_next(position)
         };
+        // 设置里关了「下一句」就不显示：窗口高度也是按这个开关算的
+        if !style.show_next {
+            next_text = None;
+        }
 
         // 主体文案：当前行 → 前奏/尾奏占位标题 → 取词失败提示
         let primary = current_text
@@ -303,20 +342,27 @@ impl Render for DesktopLyricsView {
         let next_w = next_text.as_ref().map_or(0.0, |text| {
             text_width(window, text.as_ref(), style.font_size * 0.58, FontWeight::NORMAL)
         });
-        // 主歌词最多折两行（line_clamp(2)），行高是字号的 1.25 倍
+        // 主歌词最多折两行（line_clamp(2)），行高用 LINE_HEIGHT_RATIO
         let primary_lines = (primary_w / text_max_w.max(1.0)).ceil().clamp(1.0, 2.0);
-        let mut block_h = primary_lines * style.font_size * 1.25;
+        let mut block_h = primary_lines * style.font_size * LINE_HEIGHT_RATIO;
         if next_text.is_some() {
-            block_h += 6.0 + style.font_size * 0.58 * 1.25;
+            block_h += 6.0 + style.font_size * 0.58 * LINE_HEIGHT_RATIO;
         }
-        // 每侧留出 12px / 8px 余量：区域同时裁剪绘制，贴太紧会把字切掉
+        // 每侧留出 12px / 12px 余量：区域同时裁剪绘制，贴太紧会把字切掉
         let block_w = primary_w.min(text_max_w).max(next_w.min(text_max_w));
-        let region = (
-            (((window_w - block_w) / 2.0) - 12.0).max(0.0).round() as i32,
-            (((window_h - block_h) / 2.0) - 8.0).max(0.0).round() as i32,
-            (block_w + 24.0).min(window_w).round() as i32,
-            (block_h + 16.0).min(window_h).round() as i32,
-        );
+        // 兜底：文字块（含余量）装不进窗口时，命中区就用整窗。
+        // `SetWindowRgn` 会连绘制一起裁掉，区域一旦比文字矮，歌词字顶就被切掉——
+        // 那种情况宁可整窗可点，也不能少半个字。
+        let region = if block_h + 24.0 >= window_h || block_w + 24.0 >= window_w {
+            (0, 0, window_w.round() as i32, window_h.round() as i32)
+        } else {
+            (
+                (((window_w - block_w) / 2.0) - 12.0).max(0.0).round() as i32,
+                (((window_h - block_h) / 2.0) - 12.0).max(0.0).round() as i32,
+                (block_w + 24.0).min(window_w).round() as i32,
+                (block_h + 24.0).min(window_h).round() as i32,
+            )
+        };
         if self.hit_region != Some(region) {
             self.hit_region = Some(region);
             let (x, y, width, height) = region;
@@ -335,7 +381,7 @@ impl Render for DesktopLyricsView {
             .text_size(px(style.font_size))
             .font_weight(FontWeight::BOLD)
             .text_color(hex_rgb(style.color))
-            .line_height(relative(1.25))
+            .line_height(relative(LINE_HEIGHT_RATIO))
             .line_clamp(2)
             .child(primary);
 
@@ -347,6 +393,7 @@ impl Render for DesktopLyricsView {
                 .text_size(px(style.font_size * 0.58))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(hex_rgb(style.color))
+                .line_height(relative(LINE_HEIGHT_RATIO))
                 .line_clamp(1)
                 .child(text)
         });
@@ -374,7 +421,7 @@ impl Render for DesktopLyricsView {
 
 /// 桌面歌词浮窗的窗口参数：无边框、透明、置顶；有记忆位置就还原，否则屏幕底部居中
 pub(crate) fn window_options(cx: &App, saved_pos: Option<(f32, f32)>, style: LyricStyle) -> WindowOptions {
-    let (width, height) = window_size(style.font_size);
+    let (width, height) = window_size(style.font_size, style.show_next);
     let (origin, display_size) = cx.primary_display().map_or_else(
         || (point(px(0.0), px(0.0)), size(px(FALLBACK_DISPLAY.0), px(FALLBACK_DISPLAY.1))),
         |display| {

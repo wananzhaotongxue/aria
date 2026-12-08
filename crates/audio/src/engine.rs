@@ -92,6 +92,7 @@ impl Engine {
             position_ms: shared.position_ms(),
             duration_ms: shared.duration_ms(),
             volume: shared.volume(),
+            levels: shared.levels(),
         }
     }
 

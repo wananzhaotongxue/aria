@@ -31,26 +31,26 @@ pub(crate) const fn rgba(hex: u32, alpha: f32) -> Rgba {
 /// 窗口画布背景色（完全透明，玻璃感全部交给 DWM 亚克力材质）
 pub(crate) const CANVAS_BG: Rgba = rgba(0x0a_0e_0c, 0.0);
 
-/// 工作区主卡片背景色（Level 1 半透明磨砂层，叠在画布上形成通透玻璃感）
-pub(crate) const CARD_BG: Rgba = rgba(0x2b_34_2f, 0.55);
+/// 工作区主卡片背景色（液态玻璃：薄着色层，透出底衬彩色极光与桌面模糊）
+pub(crate) const CARD_BG: Rgba = rgba(0x14_18_17, 0.28);
 
-/// 卡片边框颜色（亚克力高光边）
-pub(crate) const CARD_BORDER: Rgba = rgba(0xffffff, 0.1);
+/// 卡片边框颜色（玻璃发丝高光边）
+pub(crate) const CARD_BORDER: Rgba = rgba(0xffffff, 0.22);
 
 /// 悬停高亮背景色（Level 2 填充色微变）
-pub(crate) const SURFACE_HOVER: Rgba = rgba(0xffffff, 0.09);
+pub(crate) const SURFACE_HOVER: Rgba = rgba(0xffffff, 0.10);
 
-/// 翡翠绿品牌主色（深色底上提亮，保证对比度）
-pub(crate) const ACCENT_GREEN: Rgba = hex_rgb(0x34d399);
+/// 品牌主色：低饱和沉稳青绿（专业 Hi-Fi 质感，替代高饱和 AI 翠绿）
+pub(crate) const ACCENT_GREEN: Rgba = hex_rgb(0x2f_a0_8d);
 
-/// 翡翠绿悬停加深色
-pub(crate) const ACCENT_GREEN_HOVER: Rgba = hex_rgb(0x10b981);
+/// 品牌主色悬停加深
+pub(crate) const ACCENT_GREEN_HOVER: Rgba = hex_rgb(0x25_85_73);
 
-/// 翡翠绿极浅背景（用于声波指示或激活点缀）
-pub(crate) const ACCENT_GREEN_LIGHT: Rgba = rgba(0x34d399, 0.16);
+/// 品牌主色极浅背景（用于声波指示或激活点缀）
+pub(crate) const ACCENT_GREEN_LIGHT: Rgba = rgba(0x2f_a0_8d, 0.16);
 
-/// 翡翠绿轻描边色
-pub(crate) const ACCENT_GREEN_BORDER: Rgba = rgba(0x34d399, 0.38);
+/// 品牌主色轻描边色
+pub(crate) const ACCENT_GREEN_BORDER: Rgba = rgba(0x2f_a0_8d, 0.38);
 
 // 基础文字颜色层级
 pub(crate) const TEXT_PRIMARY: Rgba = hex_rgb(0xf2f5f3);
@@ -75,14 +75,30 @@ pub(crate) fn row_sizes(n: usize) -> std::rc::Rc<Vec<Size<Pixels>>> {
     std::rc::Rc::new((0..n).map(|_| size(px(0.0), px(ROW_HEIGHT))).collect())
 }
 
-/// 构造主内容圆角卡片容器（Level 1：无生硬外边框，轻微漫反射投影）
+/// 构造主内容圆角卡片容器（液态玻璃：半透明底 + 顶部斜向柔光 + 发丝高光边）
 pub(crate) fn main_card() -> Div {
     div()
+        .relative()
         .bg(CARD_BG)
         .rounded(px(12.0))
         .border_1()
         .border_color(CARD_BORDER)
         .shadow_sm()
+        // 顶部斜向柔光：模拟玻璃表面的折射高光，让卡片有「液体」厚度感
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(120.0))
+                .rounded(px(12.0))
+                .bg(linear_gradient(
+                    160.0,
+                    linear_color_stop(rgba(0xffffff, 0.30), 0.0),
+                    linear_color_stop(rgba(0xffffff, 0.0), 1.0),
+                )),
+        )
 }
 
 /// 构造通用胶囊徽标组件

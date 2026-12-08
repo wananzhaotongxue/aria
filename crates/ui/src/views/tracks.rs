@@ -8,7 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use aria_api::model::Song;
+use aria_api::model::{Playlist, Song};
 
 use crate::bridge::{Backend, Msg};
 use crate::format::format_duration;
@@ -76,8 +76,8 @@ pub(crate) struct RowContext<'a> {
     pub(crate) qualities: &'a HashMap<String, &'static str>,
     /// 批量选择态：`Some` 表示处于批量模式，集合内为已勾选的行下标
     pub(crate) checked: Option<&'a HashSet<usize>>,
-    /// 当前列表是否为「我喜欢」：里面的歌已在收藏里，不再展示收藏按钮
-    pub(crate) in_liked: bool,
+    /// 当前「我喜欢」歌单的歌曲 hash 集合（`Some` 时红心可切换收藏/取消收藏）
+    pub(crate) liked_hashes: Option<&'a HashSet<String>>,
 }
 
 /// 单击行回调函数类型
@@ -203,8 +203,6 @@ pub(crate) fn track_row(
 
     let play_queue = ctx.queue.clone();
     let play_shell = ctx.shell.clone();
-    let like_queue = ctx.queue.clone();
-    let like_backend = ctx.backend.clone();
     let is_selected = ctx.selected_index == Some(index);
     let on_select = ctx.on_select.clone();
     let batch = ctx.checked.is_some();
@@ -335,8 +333,6 @@ pub(crate) fn track_row(
             let removable_listid = removable_listid.cloned();
             let menu_shell = ctx.shell.clone();
             let menu_song = song.clone();
-            // 「我喜欢」里的歌本来就在该歌单里，不再提供收藏按钮
-            let in_liked = ctx.in_liked;
 
             div()
                 .w(px(100.0))
@@ -373,25 +369,67 @@ pub(crate) fn track_row(
                         // 行自身的 hover 判定失效，按钮一被悬浮就整体淡出且点不到。
                         // 改用 mouse-down 阻止冒泡，行不会收到点击，自然不会再切歌。
                         .on_mouse_down(MouseButton::Left, |_event, _window, cx| cx.stop_propagation())
-                        // [ 红心 ] 收藏到「我喜欢」
-                        .when(!in_liked, |this| {
-                            this.child(
-                                Button::new(("like", index))
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Heart)
-                                    .tooltip("收藏到「我喜欢」")
-                                    .on_click(move |_event, _window, _cx| {
-                                        let Some(song) = like_queue.get(index) else {
-                                            return;
-                                        };
-                                        let song = song.clone();
-                                        let app = like_backend.app();
+                        // [ 红心 ] 收藏/取消收藏「我喜欢」：已知收藏态时点击可双向切换，
+                        // 集合未知（未加载过喜欢歌单）时退化为仅收藏。
+                        .child({
+                            let like_shell = ctx.shell.clone();
+                            let like_backend = ctx.backend.clone();
+                            let like_queue = ctx.queue.clone();
+                            // 渲染期只需颜色：已收藏显示绿色，其余显示次要色
+                            let liked = ctx
+                                .liked_hashes
+                                .is_some_and(|set| set.contains(&song.hash));
+                            div()
+                                .id(("like", index))
+                                .size(px(24.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_color(if liked { ACCENT_GREEN } else { TEXT_MUTED })
+                                .hover(|s| s.bg(SURFACE_HOVER))
+                                .on_click(move |_event, _window, cx| {
+                                    let Some(song) = like_queue.get(index) else {
+                                        return;
+                                    };
+                                    let song = song.clone();
+                                    // 不能在这里 `shell.read(cx)`：外壳可能正在渲染中，
+                                    // 重复借用同一个 RefCell 会 panic。方向改由渲染期的快照
+                                    // 决定——外壳每次变更都会把最新集合推送到视图，
+                                    // 因此本行重建后捕获到的 `liked` 就是点击时的真实状态。
+                                    let now_liked = !liked;
+                                    // 后端返回前先翻转红心：否则从点击到歌单重拉之间毫无反馈，
+                                    // 看起来就像「点了没反应」。
+                                    let shell = like_shell.clone();
+                                    let hash = song.hash.clone();
+                                    let song_owned = song.clone();
+                                    cx.defer(move |cx| {
+                                        shell
+                                            .update(cx, |shell, cx| {
+                                                shell.toggle_liked_hash(&hash, now_liked, Some(&song_owned), cx)
+                                            })
+                                            .ok();
+                                    });
+                                    let app = like_backend.app();
+                                    // 未收藏 → 加入「我喜欢」；已收藏 → 从「我喜欢」移除
+                                    if now_liked {
                                         like_backend.spawn(async move {
-                                            Msg::Liked(app.like(&song).await.map_err(|error| error.to_string()))
+                                            Msg::Liked(
+                                                app.like(&song).await.map_err(|error| error.to_string()),
+                                            )
                                         });
-                                    }),
-                            )
+                                    } else if song.fileid != 0 {
+                                        like_backend.send(Msg::RemoveTracks {
+                                            listid: Playlist::LIKED_LISTID.to_owned(),
+                                            fileids: vec![song.fileid],
+                                        });
+                                    } else {
+                                        tracing::warn!(hash = %song.hash, "取消收藏失败：曲目缺少 fileid");
+                                    }
+                                })
+                                .child(Icon::new(IconName::Heart).size(px(14.0)))
+                                .into_any_element()
                         })
                         // [ ··· 更多 ] 展开菜单：仅歌单上下文提供「从歌单移除」
                         .when(removable_listid.is_some(), |this| {

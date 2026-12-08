@@ -62,6 +62,8 @@ pub struct Snapshot {
     pub duration_ms: u64,
     /// 音量增益（1.0 为原始音量）
     pub volume: f32,
+    /// 实时音浪能量（输出回调写入的近似包络，0.0..=1.0）
+    pub levels: [f32; crate::levels::LEVEL_BARS],
 }
 
 /// 音频引擎异步通知事件

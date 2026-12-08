@@ -14,8 +14,6 @@ pub(crate) struct AlbumPalette {
     pub(crate) secondary: Hsla,
     /// 封面漫反射环绕投影色
     pub(crate) glow: Hsla,
-    /// 底层微调浅色渐变底（柔和透亮，与纯白自然过渡）
-    pub(crate) surface_tint: Hsla,
 }
 
 impl Default for AlbumPalette {
@@ -25,7 +23,6 @@ impl Default for AlbumPalette {
             primary: hsla(348.0 / 360.0, 0.75, 0.82, 0.22),
             secondary: hsla(16.0 / 360.0, 0.70, 0.78, 0.18),
             glow: hsla(350.0 / 360.0, 0.65, 0.72, 0.28),
-            surface_tint: hsla(345.0 / 360.0, 0.35, 0.98, 1.0),
         }
     }
 }
@@ -157,7 +154,6 @@ pub(crate) fn extract_palette_from_bytes(bytes: &[u8]) -> Option<AlbumPalette> {
         primary: hsla(h1 / 360.0, s1, l1, 0.22),
         secondary: hsla(h2 / 360.0, s2, l2, 0.18),
         glow: hsla(h1 / 360.0, s1, l1, 0.28),
-        surface_tint: hsla(h1 / 360.0, (s1 * 0.40).clamp(0.15, 0.35), 0.98, 1.0),
     })
 }
 
@@ -186,7 +182,6 @@ pub(crate) fn fallback_palette(title: &str, singer: &str) -> AlbumPalette {
         primary: hsla(h1 / 360.0, 0.70, 0.80, 0.20),
         secondary: hsla(h2 / 360.0, 0.65, 0.76, 0.16),
         glow: hsla(h1 / 360.0, 0.65, 0.72, 0.26),
-        surface_tint: hsla(h1 / 360.0, 0.25, 0.98, 1.0),
     }
 }
 
@@ -199,7 +194,6 @@ mod tests {
         let p = fallback_palette("LOVE", "周杰伦");
         assert!(p.primary.l >= 0.70);
         assert!(p.secondary.l >= 0.70);
-        assert!(p.surface_tint.l >= 0.95);
     }
 
     #[test]

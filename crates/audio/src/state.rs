@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::{State, TrackRef};
+use crate::{State, TrackRef, levels::LevelBank};
 
 pub(crate) struct Shared {
     state: AtomicU8,
@@ -18,6 +18,8 @@ pub(crate) struct Shared {
     track: Mutex<Option<TrackRef>>,
     /// 输出流错误（实时线程写入，非实时线程读取并记录日志）
     stream_error: Mutex<Option<String>>,
+    /// 实时音浪能量（输出回调写入，UI 读取）
+    levels: LevelBank,
 }
 
 fn state_to_u8(state: State) -> u8 {
@@ -48,6 +50,7 @@ impl Shared {
             flush: AtomicBool::new(false),
             track: Mutex::new(None),
             stream_error: Mutex::new(None),
+            levels: LevelBank::new(),
         })
     }
 
@@ -124,6 +127,16 @@ impl Shared {
     pub(crate) fn set_position(&self, position_ms: u64, duration_ms: u64) {
         self.position_ms.store(position_ms, Ordering::Relaxed);
         self.duration_ms.store(duration_ms, Ordering::Relaxed);
+    }
+
+    /// 写入实时音浪能量（输出回调线程调用）
+    pub(crate) fn store_levels(&self, levels: &[f32]) {
+        self.levels.store_levels(levels);
+    }
+
+    /// 读取实时音浪能量快照（UI 线程调用）
+    pub(crate) fn levels(&self) -> [f32; crate::levels::LEVEL_BARS] {
+        self.levels.levels()
     }
 }
 

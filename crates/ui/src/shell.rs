@@ -1,5 +1,6 @@
 //! 应用主外壳：导航、内容承载、播放调度、播放队列抽屉与桌面歌词窗口
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,6 +119,8 @@ pub(crate) struct AppShell {
     awaiting_personal_fm: bool,
     /// 歌曲行三点菜单（None 表示未打开）
     row_menu: Option<RowMenu>,
+    /// 当前「我喜欢」歌单的歌曲 hash 集合（红心按钮据此切换收藏/取消收藏）
+    pub(crate) liked_hashes: Arc<HashSet<String>>,
     /// 切音质重播时应保持暂停（切音质不改变当前播放状态）
     replay_paused: bool,
     /// 进入红心漫游前的播放模式（退出后恢复）
@@ -231,6 +234,7 @@ impl AppShell {
             is_starting_personal_fm: false,
             awaiting_personal_fm: false,
             row_menu: None,
+            liked_hashes: Arc::new(HashSet::new()),
             replay_paused: false,
             fm_mode_backup: None,
             player_sub: None,
@@ -400,10 +404,18 @@ impl AppShell {
             },
             Msg::Liked(result) => self.on_liked(result, cx),
             // 歌曲真实最高音质的批量结果：写入共享播放模型，各列表自行重渲染
+            //
+            // 关键：先释放 model 可变借用，再触发 notify。若在 update 闭包内调 notify，
+            // 会同步调度子视图重渲染，子视图里 `player.read(cx)` 与外层 `update`
+            // 形成的可变借用冲突，直接 panic（"RefCell already borrowed mutably"）。
             Msg::Qualities(list) => {
-                self.player.update(cx, |model, model_cx| {
-                    model.apply_qualities(list);
-                    model_cx.notify();
+                let handle = self.player.clone();
+                handle.update(cx, |model, _model_cx| model.apply_qualities(list));
+                // notify 必须延到本次更新结束：在 update 闭包内 notify 会同步递归
+                // 触发子视图重渲染，子视图里 `player.read(cx)` 与外层 update
+                // 的可变借用冲突，直接 panic（"RefCell already borrowed mutably"）。
+                cx.defer(move |cx| {
+                    handle.update(cx, |_model, model_cx| model_cx.notify());
                 });
             }
             // 播放请求：过期的响应必须丢弃，否则旧歌会抢在新歌之前起播
@@ -1036,6 +1048,12 @@ impl AppShell {
 
     /// 从歌单中批量移除歌曲
     fn remove_tracks(&mut self, listid: &str, fileids: &[i64]) {
+        tracing::info!(
+            %listid,
+            fileids = fileids.iter().take(3).map(|v| v.to_string()).collect::<Vec<_>>().join(","),
+            total = fileids.len(),
+            "请求移除歌单歌曲"
+        );
         if fileids.is_empty() {
             return;
         }
@@ -1088,6 +1106,52 @@ impl AppShell {
     /// 批量查询歌曲真实最高音质（已查询过的 hash 不重复请求）
     pub(crate) fn request_qualities(&mut self, songs: &[Song], cx: &mut Context<Self>) {
         crate::views::tracks::request_qualities(&self.player, &self.backend, songs, cx);
+    }
+
+    /// 更新「我喜欢」歌单的歌曲 hash 集合，并推送到各曲目列表视图。
+    /// 必须在收集集合的视图之外完成：推送给子视图后由各视图自行 notify 重绘，
+    /// 不能由子视图在渲染期反向 `read` 外壳实体（重复借用会 panic）。
+    pub(crate) fn set_liked_hashes(&mut self, hashes: Arc<HashSet<String>>, cx: &mut Context<Self>) {
+        tracing::info!(count = hashes.len(), "收到「我喜欢」歌单曲目集合");
+        self.liked_hashes = hashes.clone();
+        if let Some(views) = self.views.as_ref() {
+            views.favorites.update(cx, |view, cx| view.set_liked_hashes(hashes.clone(), cx));
+            views.discover.update(cx, |view, cx| view.set_liked_hashes(hashes.clone(), cx));
+            views.search.update(cx, |view, cx| view.set_liked_hashes(hashes, cx));
+        }
+    }
+
+    /// 乐观切换单曲的收藏态：不等后端响应就翻转红心颜色，
+    /// 否则从点击到歌单重拉之间红心没有任何变化，看起来像点了没反应。
+    /// `liked` 为操作后的期望状态（true=已收藏，false=已取消收藏）。
+    ///
+    /// `song` 为触发点击的那首曲目；若当前浏览的是「我喜欢」歌单，
+    /// 立即把它插入/删除到曲目列表，用户不必等 tracks_all 拉完一整张歌单。
+    pub(crate) fn toggle_liked_hash(
+        &mut self,
+        hash: &str,
+        liked: bool,
+        song: Option<&Song>,
+        cx: &mut Context<Self>,
+    ) {
+        tracing::info!(%hash, liked, "切换收藏态");
+        if liked {
+            Arc::make_mut(&mut self.liked_hashes).insert(hash.to_owned());
+        } else {
+            Arc::make_mut(&mut self.liked_hashes).remove(hash);
+        }
+        // 必须在同一事务里把新集合推给各视图：`Arc::make_mut` 会替换掉 Arc，
+        // 只 notify 外壳不会把新集合带到视图，红心仍会读旧 Arc 而判定方向反转。
+        let hashes = self.liked_hashes.clone();
+        if let Some(views) = self.views.as_ref() {
+            if let Some(song) = song {
+                views.favorites.update(cx, |view, cx| view.apply_liked_optimistic(song, liked, cx));
+            }
+            views.favorites.update(cx, |view, cx| view.set_liked_hashes(hashes.clone(), cx));
+            views.discover.update(cx, |view, cx| view.set_liked_hashes(hashes.clone(), cx));
+            views.search.update(cx, |view, cx| view.set_liked_hashes(hashes, cx));
+        }
+        cx.notify();
     }
 
     /// 处理登录成功事件
@@ -1829,10 +1893,16 @@ impl Render for AppShell {
             Nav::Login => views.login.clone().into_any_element(),
         };
 
-        // 根容器填满窗口视口
-        v_flex()
+        // 根容器填满窗口视口。
+        // 这里必须用视口的显式像素尺寸：`size_full()` 的百分比高度在外层
+        // Root 包裹层里会被解析成 auto，导致内容把底部播放栏顶出窗口。
+        let viewport = window.viewport_size();
+        div()
             .relative()
-            .size_full()
+            .flex()
+            .flex_col()
+            .w(viewport.width)
+            .h(viewport.height)
             .bg(CANVAS_BG)
             .text_color(TEXT_PRIMARY)
             .overflow_hidden()
@@ -1842,12 +1912,15 @@ impl Render for AppShell {
                     this.toggle_play(cx);
                 }
             }))
+            // 液态玻璃底衬：几团缓慢漂移的彩色极光，垫在卡片下面
+            .children(aurora_backdrop())
             .child(
                 div()
                     .relative()
                     .flex()
                     .flex_row()
-                    .flex_1()
+                    .w_full()
+                    .h(px((f32::from(viewport.height) - 72.0).max(0.0)))
                     .min_h(px(0.0))
                     .p(px(8.0))
                     .gap(px(8.0))
@@ -1857,8 +1930,9 @@ impl Render for AppShell {
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .h(px((f32::from(viewport.height) - 72.0 - 16.0).max(0.0)))
                             .min_w(px(0.0))
-                            .h_full()
+                            .min_h(px(0.0))
                             .overflow_hidden()
                             .child(self.top_header(window, cx))
                             .child(div().flex_1().min_h(px(0.0)).child(crate::motion::page_entrance(
@@ -1868,13 +1942,71 @@ impl Render for AppShell {
                     )
                     .children(self.queue_drawer(cx)),
             )
-            .child(views.player_bar.clone())
+            .child(
+                // 播放栏绝对固定在窗口底部：不依赖 flex 高度分配，
+                // 避免主内容被 GPUI 百分比高度撑开把播放栏挤出视口。
+                div()
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .h(px(72.0))
+                    .child(views.player_bar.clone()),
+            )
             .children(self.toast_element(cx))
             // 菜单用窗口坐标定位，必须挂在窗口根节点下
             .children(self.row_menu_overlay(window, cx))
             .children(self.preferences_overlay(cx))
             .into_any_element()
     }
+}
+
+/// 一团缓慢漂移的彩色极光。
+///
+/// GPUI 没有元素级背景模糊，半透明卡片透出的是窗口的 DWM 亚克力（桌面）。
+/// 桌面若是深色，卡片看起来就是一块死黑，玻璃感全无。所以在画布最底层铺这些
+/// 彩色光团，卡片低不透明度后透出的就是流动的光。
+fn aurora_blob(top: f32, left: f32, size: f32, hue: f32, period_ms: u64, phase_offset: f32) -> AnyElement {
+    // `with_animation` 需要稳定的元素 id，用坐标区分即可
+    let id = (top.abs() as u32) * 1000 + left.abs() as u32;
+    div()
+        .absolute()
+        .top(px(top))
+        .left(px(left))
+        .size(px(size))
+        .rounded_full()
+        // 线性渐变到全透明，边缘自然散开，避免出现生硬圆边
+        .bg(linear_gradient(
+            150.0,
+            linear_color_stop(hsla(hue, 0.90, 0.62, 0.78), 0.0),
+            linear_color_stop(hsla(hue + 0.08, 0.90, 0.62, 0.0), 1.0),
+        ))
+        .shadow_2xl()
+        .with_animation(
+            ("aurora", id),
+            Animation::new(Duration::from_millis(period_ms))
+                .repeat()
+                .with_max_fps(20.0),
+            move |blob, delta| {
+                let phase = delta * std::f32::consts::TAU + phase_offset;
+                let scale = 1.0 + 0.12 * phase.sin();
+                blob.top(px(top + 22.0 * phase.sin()))
+                    .left(px(left + 18.0 * (phase * 1.3).cos()))
+                    .size(px(size * scale))
+                    .opacity(0.78 + 0.28 * (phase * 0.7).sin())
+            },
+        )
+        .into_any_element()
+}
+
+/// 液态玻璃底衬光团集合（青绿 / 靛蓝 / 品红 / 天蓝四色缓慢流动）
+fn aurora_backdrop() -> Vec<AnyElement> {
+    vec![
+        aurora_blob(-120.0, -140.0, 520.0, 0.46, 11_000, 0.0),
+        aurora_blob(-160.0, 460.0, 560.0, 0.62, 13_000, 1.7),
+        aurora_blob(300.0, 600.0, 520.0, 0.92, 15_000, 3.1),
+        aurora_blob(360.0, -60.0, 480.0, 0.55, 12_000, 4.6),
+    ]
 }
 
 #[cfg(test)]

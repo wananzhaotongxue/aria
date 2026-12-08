@@ -4,6 +4,7 @@
 mod decoder;
 mod engine;
 mod error;
+mod levels;
 mod output;
 mod resample;
 mod ring;
@@ -13,5 +14,6 @@ mod types;
 pub use decoder::{DecodedChunk, Decoder};
 pub use engine::{Engine, spawn};
 pub use error::Error;
+pub use levels::LEVEL_BARS;
 pub use resample::Resampler;
 pub use types::{Event, FetchError, FetchResult, Fetcher, ReadSeek, Snapshot, State, TrackRef};

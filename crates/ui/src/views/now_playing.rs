@@ -14,7 +14,9 @@ use aria_api::model::LyricLine;
 use crate::bridge::Backend;
 use crate::format::lyric_index;
 use crate::palette::{AlbumPalette, fallback_palette};
-use crate::theme::{TEXT_MUTED, TEXT_PRIMARY, hex_rgb, notice_with_icon, quality_badge, song_cover};
+use crate::theme::{
+    TEXT_MUTED, TEXT_PRIMARY, hex_rgb, notice_with_icon, quality_badge, rgba, song_cover,
+};
 use crate::views::player::PlayerModel;
 
 /// 歌词视图
@@ -42,6 +44,8 @@ pub(crate) struct NowPlayingView {
     follow_scheduled: bool,
     /// 当前专辑提取的光晕调色盘（滤除脏灰，动态自适应封面色调）
     palette: AlbumPalette,
+    /// 整页背景用的高斯模糊封面（铺满播放页，歌词压在上面滚动）
+    backdrop: Option<Arc<Image>>,
     _sub: Subscription,
 }
 
@@ -62,6 +66,21 @@ fn lyric_fade(distance: usize) -> f32 {
         2 => 0.35,
         _ => 0.15,
     }
+}
+
+/// 生成整页背景用的高斯模糊封面图。
+///
+/// 先把封面缩到 56×56 再模糊一次：铺满整页时由显卡放大采样，
+/// 等效于很强的模糊，但 CPU 只处理几千像素，切歌不掉帧。
+fn blurred_backdrop(bytes: &[u8]) -> Option<Arc<Image>> {
+    let cover = image::load_from_memory(bytes).ok()?;
+    let small = cover.resize_to_fill(56, 56, image::imageops::FilterType::Triangle);
+    let blurred = image::imageops::blur(&small, 2.5);
+    let mut png = Vec::new();
+    blurred
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
 }
 
 impl NowPlayingView {
@@ -92,6 +111,7 @@ impl NowPlayingView {
             scroll_settled: Rc::new(Cell::new(true)),
             follow_scheduled: false,
             palette: AlbumPalette::default(),
+            backdrop: None,
             _sub: sub,
         }
     }
@@ -107,6 +127,7 @@ impl NowPlayingView {
         self.status = None;
         self.followed = None;
         self.palette = AlbumPalette::default();
+        self.backdrop = None;
         cx.notify();
     }
 
@@ -200,8 +221,10 @@ impl NowPlayingView {
 
         // 优先使用高品质亮温调色盘即刻铺底
         self.palette = fallback_palette(title.as_ref(), singer.as_ref());
+        // 新歌还没拉到封面：先撤掉旧底图，避免显示上一首的模糊封面
+        self.backdrop = None;
 
-        // 异步提取封面真实量化主色调
+        // 异步提取封面真实量化主色调，并生成整页背景用的高斯模糊底图
         //
         // 请求必须交给 Tokio 运行时：GPUI 前台执行器没有 Tokio reactor，
         // 在 `cx.spawn` 里直接 await reqwest 会 panic
@@ -217,17 +240,24 @@ impl NowPlayingView {
                             .build()
                             .ok()?;
                         let resp = client.get(&cover_url).send().await.ok()?;
-                        resp.bytes().await.ok()
+                        let bytes = resp.bytes().await.ok()?;
+                        // 解码与模糊都放在后台线程完成，切歌不卡界面
+                        Some((
+                            crate::palette::extract_palette_from_bytes(&bytes),
+                            blurred_backdrop(&bytes),
+                        ))
                     })
                     .await;
-                let Ok(Some(bytes)) = fetched else {
-                    return;
-                };
-                let Some(extracted) = crate::palette::extract_palette_from_bytes(&bytes) else {
+                let Ok(Some((extracted, backdrop))) = fetched else {
                     return;
                 };
                 let _ = this.update(cx, |view, cx| {
-                    view.palette = extracted;
+                    if let Some(extracted) = extracted {
+                        view.palette = extracted;
+                    }
+                    if let Some(backdrop) = backdrop {
+                        view.backdrop = Some(backdrop);
+                    }
                     cx.notify();
                 });
             })
@@ -362,47 +392,52 @@ impl NowPlayingView {
             .items_center()
             .justify_center()
             .child(
-                div()
-                    .relative()
-                    .w(px(320.0))
-                    .h(px(320.0))
-                    .flex()
+                v_flex()
                     .items_center()
-                    .justify_center()
-                    // 封面边缘微弱同色柔光漫反射投影（随呼吸舒缓律动）
-                    .child({
-                        let ambient_glow = div()
-                            .absolute()
-                            .size(px(350.0))
-                            .rounded(px(32.0))
-                            .bg(glow_color)
-                            .shadow_2xl();
-                        if is_playing {
-                            ambient_glow
-                                .with_animation(
-                                    "ambient_glow",
-                                    Animation::new(Duration::from_millis(3200))
-                                        .repeat()
-                                        .with_easing(pulsating_between(0.18, 0.42)),
-                                    gpui_kit::Styled::opacity,
-                                )
-                                .into_any_element()
-                        } else {
-                            ambient_glow.opacity(0.18).into_any_element()
-                        }
-                    })
-                    // 大尺寸质感封面（圆角柔和投影）
+                    .gap(px(22.0))
                     .child(
                         div()
-                            .size(px(320.0))
-                            .rounded(px(16.0))
-                            .overflow_hidden()
-                            .shadow_2xl()
+                            .relative()
+                            .w(px(320.0))
+                            .h(px(320.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(song_cover(self.cover.as_ref(), title_label, 320.0)),
-                    ),
+                            // 封面边缘微弱同色柔光漫反射投影（随呼吸舒缓律动）
+                            .child({
+                                let ambient_glow = div()
+                                    .absolute()
+                                    .size(px(350.0))
+                                    .rounded(px(32.0))
+                                    .bg(glow_color)
+                                    .shadow_2xl();
+                                if is_playing {
+                                    ambient_glow
+                                        .with_animation(
+                                            "ambient_glow",
+                                            Animation::new(Duration::from_millis(3200))
+                                                .repeat()
+                                                .with_easing(pulsating_between(0.18, 0.42)),
+                                            gpui_kit::Styled::opacity,
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    ambient_glow.opacity(0.18).into_any_element()
+                                }
+                            })
+                            // 大尺寸质感封面（圆角柔和投影）
+                            .child(
+                                div()
+                                    .size(px(320.0))
+                                    .rounded(px(16.0))
+                                    .overflow_hidden()
+                                    .shadow_2xl()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(song_cover(self.cover.as_ref(), title_label, 320.0)),
+                            ),
+                    )
             )
     }
 }
@@ -428,12 +463,11 @@ impl Render for NowPlayingView {
         let turntable_stage = self.vinyl_turntable_stage(is_playing);
         let lyric_stream = self.lyric_stream(current, cx);
 
-        // 歌词整栏铺纯黑底（从页面顶到底、整列填满），文字压在上面，不再受整页渐变影响
+        // 歌词整栏不再铺黑底：透出整页的高斯模糊封面，歌词直接压在照片上滚动
         let right_lyrics_section = v_flex()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .bg(hex_rgb(0x000000))
             .pl_8()
             .pr_12()
             .py_10()
@@ -487,15 +521,31 @@ impl Render for NowPlayingView {
             .bg(self.palette.secondary)
             .shadow_2xl();
 
-        // 沉浸页顶层容器：微光浅渐变透亮底色 + 自适应双核弥散光晕
+        // 整页背景：专辑封面高斯模糊后铺满，再压一层暗色蒙版保证歌词可读
+        let backdrop = self.backdrop.clone().map(|source| {
+            img(source)
+                .absolute()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        });
+        let scrim = div()
+            .absolute()
+            .size_full()
+            .bg(rgba(0x000000, 0.45))
+            .into_any_element();
+
+        // 沉浸页顶层容器：模糊封面底图 + 暗色蒙版 + 自适应双核弥散光晕
         div()
             .size_full()
-            .bg(self.palette.surface_tint)
+            .bg(hex_rgb(0x0a_0a_0f))
             .relative()
             .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
+            .children(backdrop)
+            .child(scrim)
             .child(mesh_glow_1)
             .child(mesh_glow_2)
             .child(turntable_stage)

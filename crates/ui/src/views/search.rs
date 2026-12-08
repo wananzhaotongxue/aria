@@ -1,5 +1,6 @@
 //! 顶栏全局搜索页：轻量版只展示单曲结果，并支持「加载更多」。
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -39,6 +40,8 @@ pub(crate) struct SearchView {
     error: Option<SharedString>,
     /// 请求序号（用于丢弃过期响应）
     request_seq: u64,
+    /// 外壳推送的「我喜欢」hash 集合（红心据此切换收藏/取消收藏）
+    liked_hashes: Arc<HashSet<String>>,
     _sub: Subscription,
 }
 
@@ -66,8 +69,15 @@ impl SearchView {
             loading_more: false,
             error: None,
             request_seq: 0,
+            liked_hashes: Arc::new(HashSet::new()),
             _sub: sub,
         }
+    }
+
+    /// 接收外壳推送的「我喜欢」hash 集合
+    pub(crate) fn set_liked_hashes(&mut self, hashes: Arc<HashSet<String>>, cx: &mut Context<Self>) {
+        self.liked_hashes = hashes;
+        cx.notify();
     }
 
     /// 发起一次新的搜索（清空旧结果）
@@ -190,6 +200,8 @@ impl Render for SearchView {
                 sizes,
                 move |view, range, _window, cx| {
                     let app: &App = cx;
+                    // 外壳推送的「我喜欢」集合，红心据此切换收藏/取消收藏
+                    let liked_hashes = view.liked_hashes.clone();
                     let (cur_hash, is_playing) = current_play_state(&view.player, app);
                     range
                         .map(|index| {
@@ -204,7 +216,7 @@ impl Render for SearchView {
                                     on_select: None,
                                     qualities: &qualities,
                                     checked: None,
-                                    in_liked: false,
+                                    liked_hashes: Some(liked_hashes.as_ref()),
                                 },
                                 cur_hash.as_deref(),
                                 is_playing,

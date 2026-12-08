@@ -6,6 +6,26 @@
 
 use std::process::ExitCode;
 
+/// 安装 panic 钩子：把 panic 的位置（文件:行号）打进日志。
+///
+/// 默认 hook 只打印 panic 消息，不带位置；而本项目的 `RefCell already
+/// borrowed` 报错来自 `RefCell` 的 `borrow_mut()` 冲突，位置信息对定位
+/// 哪个视图在嵌套 `update` 里二次借用至关重要，所以这里补一个带位置的 hook。
+///
+/// 不用 `tracing::error!`：panic 时日志锁可能已被污染，且本 crate 只依赖
+/// `tracing-subscriber`（订阅器），不依赖 `tracing` 宏，直接写 stderr 最稳。
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "未知位置".to_string());
+        let msg = info.payload().downcast_ref::<&str>().copied();
+        let msg = msg.or_else(|| info.payload().downcast_ref::<String>().map(String::as_str));
+        eprintln!("[panic] {location}: {}", msg.unwrap_or("未知 panic 消息"));
+    }));
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -14,6 +34,8 @@ fn main() -> ExitCode {
         )
         .with_target(false)
         .init();
+
+    install_panic_hook();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
